@@ -18,6 +18,7 @@ use crate::signature;
 use crate::superblock::Superblock;
 
 use crate::types::{attrs_to_map, classify_datatype, AttrValue, DType};
+use crate::vl_data;
 
 // ---------------------------------------------------------------------------
 // File
@@ -42,15 +43,18 @@ impl File {
     /// Open an HDF5 file from an in-memory byte vector.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, Error> {
         let sig_offset = signature::find_signature(&data)?;
-        let mut superblock = Superblock::parse(&data, sig_offset)?;
-        let addr_offset = superblock.base_address;
-        // Normalize root_group_address to absolute so resolve_path_any works.
-        superblock.root_group_address += addr_offset;
+        // Trim the userblock so all addresses stored in the file become direct
+        // offsets into the data buffer. HDF5 addresses are relative to the
+        // superblock's base_address which equals sig_offset.
+        let data = if sig_offset > 0 { data[sig_offset..].to_vec() } else { data };
+        let mut superblock = Superblock::parse(&data, 0)?;
+        // Zero out base_address since the userblock has been trimmed off.
+        superblock.base_address = 0;
         Ok(Self {
             data,
             superblock,
             chunk_cache: ChunkCache::new(),
-            addr_offset,
+            addr_offset: 0,
         })
     }
 
@@ -248,15 +252,53 @@ impl<'f> Dataset<'f> {
 
     /// Read all data as `f64` values.
     pub fn read_f64(&self) -> Result<Vec<f64>, Error> {
-        let raw = self.read_raw()?;
         let dt = self.datatype()?;
+        let ds = self.dataspace()?;
+        let mut dl = self.data_layout()?;
+        if self.file.addr_offset != 0 {
+            if let DataLayout::Contiguous {
+                ref mut address, ..
+            } = dl
+            {
+                if let Some(addr) = address {
+                    *addr += self.file.addr_offset;
+                }
+            }
+        }
+        // Fast path: borrow contiguous data directly
+        if let Some(raw_slice) =
+            data_read::read_raw_data_zerocopy(&self.file.data, &dl, &ds, &dt)?
+        {
+            return Ok(data_read::read_as_f64(raw_slice, &dt)?);
+        }
+        let raw = self.read_raw()?;
         Ok(data_read::read_as_f64(&raw, &dt)?)
     }
 
     /// Read all data as `f32` values.
     pub fn read_f32(&self) -> Result<Vec<f32>, Error> {
-        let raw = self.read_raw()?;
         let dt = self.datatype()?;
+        let ds = self.dataspace()?;
+        let mut dl = self.data_layout()?;
+        // Adjust contiguous data address by base_address offset
+        if self.file.addr_offset != 0 {
+            if let DataLayout::Contiguous {
+                ref mut address, ..
+            } = dl
+            {
+                if let Some(addr) = address {
+                    *addr += self.file.addr_offset;
+                }
+            }
+        }
+        // Fast path: borrow contiguous data directly, avoiding the intermediate Vec<u8>
+        if let Some(raw_slice) =
+            data_read::read_raw_data_zerocopy(&self.file.data, &dl, &ds, &dt)?
+        {
+            return Ok(data_read::read_as_f32(raw_slice, &dt)?);
+        }
+        // Fallback: copy via read_raw for chunked/compact layouts
+        let raw = self.read_raw()?;
         Ok(data_read::read_as_f32(&raw, &dt)?)
     }
 
@@ -317,10 +359,26 @@ impl<'f> Dataset<'f> {
     }
 
     /// Read all data as `String` values.
+    ///
+    /// Handles both fixed-length strings and variable-length strings (VL data
+    /// stored in the global heap).
     pub fn read_string(&self) -> Result<Vec<String>, Error> {
         let raw = self.read_raw()?;
         let dt = self.datatype()?;
-        Ok(data_read::read_as_strings(&raw, &dt)?)
+        match &dt {
+            Datatype::VariableLength { is_string: true, .. } => {
+                let ds = self.dataspace()?;
+                let num_elements = if ds.dimensions.is_empty() { 1 } else { ds.dimensions.iter().product() };
+                Ok(vl_data::read_vl_strings(
+                    &self.file.data,
+                    &raw,
+                    num_elements,
+                    self.file.offset_size(),
+                    self.file.length_size(),
+                )?)
+            }
+            _ => Ok(data_read::read_as_strings(&raw, &dt)?),
+        }
     }
 
     /// Read all attributes of this dataset.

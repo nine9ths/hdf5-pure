@@ -317,6 +317,25 @@ pub fn read_as_f32(raw: &[u8], datatype: &Datatype) -> Result<Vec<f32>, FormatEr
         });
     }
     let count = raw.len() / elem_size;
+
+    // Fast path: native-endian f32 can use bulk copy (zero conversion overhead)
+    #[cfg(target_endian = "little")]
+    if matches!(
+        datatype,
+        Datatype::FloatingPoint {
+            size: 4,
+            byte_order: DatatypeByteOrder::LittleEndian,
+            ..
+        }
+    ) {
+        let mut result = vec![0.0f32; count];
+        for (i, val) in result.iter_mut().enumerate() {
+            let off = i * 4;
+            *val = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        }
+        return Ok(result);
+    }
+
     let order = get_byte_order(datatype);
     let mut result = Vec::with_capacity(count);
     for i in 0..count {
@@ -328,10 +347,16 @@ pub fn read_as_f32(raw: &[u8], datatype: &Datatype) -> Result<Vec<f32>, FormatEr
             Datatype::FloatingPoint { size: 8, .. } => {
                 result.push(read_f64_bytes(chunk, &order) as f32);
             }
-            Datatype::FixedPoint { signed: true, size, .. } => {
+            Datatype::FixedPoint {
+                signed: true, size, ..
+            } => {
                 result.push(read_signed_int(chunk, *size as usize, &order) as f32);
             }
-            Datatype::FixedPoint { signed: false, size, .. } => {
+            Datatype::FixedPoint {
+                signed: false,
+                size,
+                ..
+            } => {
                 result.push(read_unsigned_int(chunk, *size as usize, &order) as f32);
             }
             _ => {
@@ -372,6 +397,11 @@ pub fn read_as_strings(raw: &[u8], datatype: &Datatype) -> Result<Vec<String>, F
         Datatype::String { size, padding, .. } => {
             let elem_size = *size as usize;
             if elem_size == 0 {
+                // A zero-size string type with empty raw data represents a
+                // single empty string (scalar), not zero strings.
+                if raw.is_empty() {
+                    return Ok(vec![String::new()]);
+                }
                 return Ok(Vec::new());
             }
             if !raw.len().is_multiple_of(elem_size) {
